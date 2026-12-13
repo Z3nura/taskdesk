@@ -138,6 +138,8 @@ test('the prompt names the configured folder and no fixed person, path or routin
   assert.match(p, /~\/assistant\/wa\/threads\.md/);
   assert.doesNotMatch(p, /\.claude\/wa/);
   assert.doesNotMatch(p, /\bTim\b|Janik|reminders\.json|7:30/);
+  assert.match(p, /no ask_user for it/, 'the routine question goes out once, not as text and card');
+  assert.match(p, /Never both a question in your text and the same question on ask_user/);
   assert.match(whatsappNote('Cara'), /~\/\.claude\/wa\/threads\.md/);
 });
 
@@ -178,4 +180,37 @@ test('incoming messages of one line go one after the other: a voice note is not 
   void ch.inOrder('line-d', () => new Promise(() => {}));
   await ch.inOrder('line-d', async () => void got.push('after hung'), 20);
   assert.deepEqual(got.slice(-2), ['after failure', 'after hung']);
+});
+
+test('unlink while connect() is awaiting version check aborts without creating a socket', async () => {
+  let resolveVersion!: (v: { version: [number, number, number] }) => void;
+  const versionPromise = new Promise<{ version: [number, number, number] }>((r) => (resolveVersion = r));
+  let onVersionCalled!: () => void;
+  const versionCalled = new Promise<void>((r) => (onVersionCalled = r));
+  let socketsMade = 0;
+  wa.setBaileysForTest({
+    useMultiFileAuthState: async () => ({ state: { creds: {}, keys: {} }, saveCreds: async () => {} }),
+    fetchLatestWaWebVersion: () => {
+      onVersionCalled();
+      return versionPromise;
+    },
+    makeWASocket: () => {
+      socketsMade++;
+      return { ev: { on() {} }, end() {}, logout: async () => {} };
+    },
+    makeCacheableSignalKeyStore: (k: unknown) => k,
+    Browsers: { ubuntu: () => ['Ubuntu', 'Chrome', '1'] },
+    DisconnectReason: { loggedOut: 401, restartRequired: 515 },
+  } as never);
+  try {
+    const linking = wa.link('race-user');
+    await versionCalled;
+    await wa.unlink('race-user');
+    resolveVersion({ version: [2, 3000, 1] });
+    const st = await linking;
+    assert.equal(socketsMade, 0);
+    assert.equal(st.state, 'off');
+  } finally {
+    wa.setBaileysForTest(null);
+  }
 });

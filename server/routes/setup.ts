@@ -18,7 +18,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { Router } from './router.ts';
 import { DEMO, json, readBody, route } from './router.ts';
-import type { Ctx } from '../ctx.ts';
+import { byAgent, type Ctx } from '../ctx.ts';
 import { canAttachTerminal, ctxPerson, personHome, trackTerminal } from '../authz.ts';
 import { githubDeviceOf } from '../ghdevice.ts';
 import { MODE, isServer } from '../mode.ts';
@@ -39,7 +39,7 @@ import { starRepo } from '../githubstar.ts';
 import { modelFor } from './accounts.ts';
 import { claudeConfigured } from '../accounts.ts';
 import { broadcast, createTask, getTask, type Task } from '../store.ts';
-import { STEP_ACTIONS, cleanSteps, computerEffect, computerOn, defaultSteps, isStepId, loadTour, mark, saveTour, usesOf, view, type Action as StepAction, type StepId, type Tour, type Who } from '../onboarding.ts';
+import { STEP_ACTIONS, cleanSteps, computerEffect, computerOn, defaultSteps, isRetiredStep, isStepId, loadTour, retiredNote, mark, saveTour, usesOf, view, type Action as StepAction, type StepId, type Tour, type Who } from '../onboarding.ts';
 import { invalidateClaudeLogin, modelsReady } from '../modelready.ts';
 import { INSTALL_IDS, demoStatus, installStatus, startInstall, type InstallId } from '../installer.ts';
 import { claudeBin } from '../runner.ts';
@@ -187,7 +187,7 @@ async function startSetupAgent(ctx: Ctx, want: string[] | null): Promise<{ task:
   if (model === null) return { error: `Pick a model for ${getProvider(provider).name} first.` };
   const name = ctxPerson(ctx)?.name ?? userName();
   const task = createTask({
-    prompt: setupAgentPrompt({ platform, items: todo, later, name, only: !!want }),
+    prompt: setupAgentPrompt({ platform, items: todo, later, name, only: !!want, language: getSettings(ctx.person ?? null).language }),
     cwd: homeOf(ctx), provider, model, place: 'mac',
     title: todo.length === 1 ? `Set up ${todo[0].title.toLowerCase()}` : 'Set up Taskdesk',
     ...origin(ctx),
@@ -212,7 +212,7 @@ export async function startMovedSetup(ctx: Ctx, o: { title: string; lead: string
   const model = (await modelFor(getProvider(use.provider), use.model)) ?? '';
   const name = ctxPerson(ctx)?.name ?? userName();
   const task = createTask({
-    prompt: setupAgentPrompt({ platform, items: todo, later, name }),
+    prompt: setupAgentPrompt({ platform, items: todo, later, name, language: getSettings(ctx.person ?? null).language }),
     cwd: homeOf(ctx), provider: use.provider, model, place: 'mac',
     title: o.title,
     ...origin(ctx),
@@ -274,13 +274,6 @@ async function stepEffect(ctx: Ctx, step: StepId, action: StepAction, value: unk
       if (!u) throw new Refused('value: {everyday: boolean, dev: boolean} with at least one true (or "everyday", "dev", "both").', 400);
       saveSettings({ features: featuresOf({ ...getSettings(ctx.person ?? null).features, developer: u.dev }) }, ctx.person ?? null);
       return u;
-    }
-    case 'install': {
-      if (action !== 'done') return value;
-      if (DEMO) return value;
-      const st = installStatus();
-      if (!st.ready) throw new Refused(`Not everything is installed yet (${st.items.filter((i) => i.state !== 'present' && i.state !== 'done').map((i) => i.title).join(', ')}): POST /api/install, then GET /api/install until ready. Or skip this step.`);
-      return st.items.map((i) => i.id);
     }
     case 'model': {
       if (action === 'skip') {
@@ -349,6 +342,8 @@ async function onboardingRoute(ctx: Ctx, body: Record<string, unknown>) {
     return { ...tourView(person), ...(note ? { note } : {}) };
   }
   const step = body.step;
+  // A step the tour no longer has ('install'): an older agent's call goes through unchanged, with a note.
+  if (isRetiredStep(step)) return { ...tourView(person), note: retiredNote(step) };
   if (!isStepId(step)) throw new Refused(`step: one of ${stepsOf(t).join(', ')}`, 400);
   if (!stepsOf(t).includes(step)) throw new Refused(`The step "${step}" is not part of the tour here (${stepsOf(t).join(', ')}).`, 404);
   const action = String(body.action ?? 'done') as StepAction;
@@ -428,7 +423,7 @@ export function register(router: Router) {
     const star = (await readBody(req).catch(() => ({} as Record<string, unknown>))).star === true;
     const person = ctx.person ?? null;
     forgetGithubLogin(who);
-    const id = openTerminal({ cwd: homeOf(ctx), command: ghLoginCommand(), onExit: (code) => {
+    const id = openTerminal({ cwd: homeOf(ctx), command: ghLoginCommand(), person: !byAgent(ctx), onExit: (code) => {
       forgetGithubLogin(who);
       broadcast({ type: 'setup-items', ...(person ? { person } : {}) });
       if (star && code === 0 && getSettings(person).githubStar !== 'starred') void starRepo(who).then((ok) => { if (ok) saveSettings({ githubStar: 'starred' }, person); });
@@ -485,8 +480,9 @@ export function register(router: Router) {
     }
     return false;
   });
-  // "Create my server" (electron/createpage.cjs) in the person's desktop app: the window gets `create-server` and asks
-  // the app (preload openCreateServer). The provider token is still pasted there by the person, never through here.
+  // "Create my server" in the person's desktop app: the window gets `create-server` and asks the app (preload
+  // openCreateServer), which opens the setup wizard at its hosting companies (web/ServerWizard.tsx). The provider's API
+  // key is still pasted there by the person, never through here.
   router.add(async (ctx, req, res, url) => {
     const { parts, method } = route(req, url);
     if (parts[0] !== 'api' || parts[1] !== 'setup' || parts[2] !== 'create-server' || parts.length !== 3 || method !== 'POST') return false;
